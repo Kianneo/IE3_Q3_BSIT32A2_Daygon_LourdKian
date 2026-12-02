@@ -48,7 +48,7 @@ function clampPlayerCount(value) {
 
 
 
-// Fisher–Yates shuffle (returns new array)
+// Fisherâ€“Yates shuffle (returns new array)
 function shuffle(list) {
   const a = list.slice();
   for (let i = a.length - 1; i > 0; i--) {
@@ -229,7 +229,7 @@ async function fetchLiveScoreboard(gameId) {
   }
 
   const data = await response.json();
-  return data; // ScoreboardResponseDto — map to per-player rolls in live wiring step
+  return data; // ScoreboardResponseDto â€” map to per-player rolls in live wiring step
 }
 
 // ---------- rendering ----------
@@ -270,7 +270,7 @@ function renderScoreboard(players, order, mode) {
 
   turnOrderEl.textContent =
     `Mode: ${mode}. Turn order: ` +
-    order.map((i) => players[i].name).join(" → ");
+    order.map((i) => players[i].name).join(" â†’ ");
 }
 
 // ---------- turn-based scoring ----------
@@ -279,12 +279,12 @@ let game = null; // { mode, order, players, currentOrderPosition }
 const BOWLING_TERMS = Object.freeze({
   strike: "STRIKE! All 10 pins down on first roll.",
   spare: "/ SPARE! 10 across two rolls.",
-  "no-score": "NO SCORE on this roll — 0 pins; standing pins remain until frame end; a 0 first roll can still become a spare if roll 2 knocks all 10.",
-  score: "SCORE — pins knocked down.",
+  "no-score": "NO SCORE on this roll â€” 0 pins; standing pins remain until frame end; a 0 first roll can still become a spare if roll 2 knocks all 10.",
+  score: "SCORE â€” pins knocked down.",
   open: "OPEN FRAME.",
   "bonus-roll": "BONUS ROLL (10th-frame extra).",
   incomplete: "FRAME NOT COMPLETE.",
-  gutter: "GUTTER — 0 pins.",
+  gutter: "GUTTER â€” 0 pins.",
   split: "SPLIT (informational; not backend-verified).",
 });
 
@@ -371,7 +371,7 @@ function buildTurnEvent(player, infoBefore, knockedPins, infoAfter, justComplete
   else if (infoAfter.isFrameComplete || infoBefore.rollNumber >= 2) outcome = OUTCOMES.OPEN;
   else outcome = OUTCOMES.SCORE;
 
-  // Build the target RecordTurnRequest payload per docs/INSTRUCTIONS.md §2:
+  // Build the target RecordTurnRequest payload per docs/INSTRUCTIONS.md Â§2:
   // exactly gameId (or sessionId) + playerId (stable Guid) + turnId (F1..F10) + scoreText.
   // All extra UI metadata below is dropped so the request matches the contract.
   return {
@@ -385,24 +385,38 @@ function buildTurnEvent(player, infoBefore, knockedPins, infoAfter, justComplete
 
 // submitTurn: per-contract, only call when a frame (turnId) is complete.
 async function submitTurn(turnData) {
-  if (!game || game.mode === "demo") return { ok: true, mode: "demo", data: turnData };
-  if (!API_BASE_URL) return { ok: false, error: "live: set API_BASE_URL (see index.html)", data: turnData };
-  try {
-    const response = await fetch(`${API_BASE_URL}/api/game/turn`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Accept": "application/json" },
-      body: JSON.stringify(turnData), // RecordTurnRequest per docs/INSTRUCTIONS.md §2
-    });
-    if (!response.ok) return { ok: false, status: response.status, data: turnData };
-    const data = await response.json().catch(() => null);
-    return { ok: true, data, event: turnData };
-  } catch (err) {
-    return { ok: false, error: err.message, data: turnData };
-  }
+const hasGameId = turnData.gameId !== undefined && turnData.gameId !== null && turnData.gameId !== "";
+const payload = {
+gameId: hasGameId ? turnData.gameId : null,
+sessionId: hasGameId ? null : (turnData.sessionId ?? null),
+playerId: turnData.playerId,
+turnId: turnData.turnId,
+scoreText: Array.isArray(turnData.scoreText)
+  ? turnData.scoreText.join(" ")
+  : String(turnData.scoreText ?? "").trim(),
+};
+
+const response = await fetch(`${API_BASE_URL}/api/game/turn`, {
+method: "POST",
+headers: { "Content-Type": "application/json", "Accept": "application/json" },
+body: JSON.stringify(payload),
+});
+
+const body = await response.json().catch(() => null);
+if (!response.ok) {
+const msg =
+  (body && (body.message || body.error || body.title)) ||
+  `Turn failed (${response.status})`;
+throw new Error(msg);
 }
 
+return body;
+}
+
+let isSubmittingRoll = false;
+
 async function submitRoll(knockedPins, viaStrike = false) {
-  if (!game) return;
+  if (!game || isSubmittingRoll) return;
   const pins = Number(knockedPins);
   const player = currentPlayer();
   if (!player) return;
@@ -428,21 +442,38 @@ async function submitRoll(knockedPins, viaStrike = false) {
     return;
   }
 
-  // local update; backend duplicate/out-of-order checks are NOT implemented here
-  player.rolls.push(pins);
-  const infoAfter = sessionInfo(player);
-  // detect completion of the frame just rolled in THIS submission
-  const justCompletedFrame =
-    infoAfter.frameNumber > infoBefore.frameNumber ||
-    (infoBefore.frameNumber === TOTAL_FRAMES && infoAfter.isFrameComplete && !infoBefore.isFrameComplete);
-  const event = buildTurnEvent(player, infoBefore, pins, infoAfter, justCompletedFrame);
-  animateOutcome(event.outcome);
-  turnStatusEl.textContent = `Submitted ${event.outcome}.`;
+  const previousRolls = [...player.rolls];
+  isSubmittingRoll = true;
+  if (submitRollButton) submitRollButton.disabled = true;
 
-  await submitTurn(event);
+  try {
+    player.rolls.push(pins);
+    const infoAfter = sessionInfo(player);
+    const justCompletedFrame =
+      infoAfter.frameNumber > infoBefore.frameNumber ||
+      (infoBefore.frameNumber === TOTAL_FRAMES && infoAfter.isFrameComplete && !infoBefore.isFrameComplete);
+    const event = buildTurnEvent(player, infoBefore, pins, infoAfter, justCompletedFrame);
 
-  renderScoreboard(game.players, game.order, game.mode);
-  advanceTurn(justCompletedFrame);
+    if (game.mode === "live" && justCompletedFrame) {
+      const result = await submitTurn(event);
+      if (!result.ok) {
+        player.rolls = previousRolls;
+        turnStatusEl.textContent = result.error || "Live turn rejected by server.";
+        return;
+      }
+      if (game.gameId) {
+        await fetchLiveScoreboard(game.gameId).catch(() => null);
+      }
+    }
+
+    animateOutcome(event.outcome);
+    turnStatusEl.textContent = `Submitted ${event.outcome}.`;
+    renderScoreboard(game.players, game.order, game.mode);
+    advanceTurn(justCompletedFrame);
+  } finally {
+    isSubmittingRoll = false;
+    if (submitRollButton) submitRollButton.disabled = false;
+  }
 }
 
 // replayable outcome animation + bowling terms
@@ -462,12 +493,46 @@ function animateRandomizingOrder() {
   turnOrderEl.classList.add("anim-shuffle");
 }
 
+async function finishLiveGame() {
+  if (!game || game.mode !== "live" || !game.gameId || game.finishedSent) return;
+  game.finishedSent = true;
+  try {
+    const response = await fetch(`${API_BASE_URL}/api/game/finish`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "application/json" },
+      body: JSON.stringify({ gameId: game.gameId, sessionId: null }),
+    });
+    const body = await response.json().catch(() => null);
+    if (!response.ok) {
+      game.finishedSent = false;
+      const msg =
+        (body && (body.message || body.error || body.title)) ||
+        `Finish failed (${response.status})`;
+      turnStatusEl.textContent = msg;
+      return;
+    }
+    if (game.gameId) {
+      await fetchLiveScoreboard(game.gameId).catch(() => null);
+    }
+    renderScoreboard(game.players, game.order, game.mode);
+    turnStatusEl.textContent = "Game finished.";
+  } catch (err) {
+    game.finishedSent = false;
+    turnStatusEl.textContent = `Finish error: ${err.message}`;
+  }
+}
+
 function advanceTurn(justCompletedFrame) {
   if (!game) return;
-
+  if (game.players.every((p) => isPlayerComplete(p))) {
+    renderTurnControls();
+    if (game.mode === "live") {
+      void finishLiveGame();
+    }
+    return;
+  }
   // current player rolls all sessions in current frame, then next player
   if (!justCompletedFrame) { renderTurnControls(); return; }
-
   const n = game.order.length;
   let next = (game.currentOrderPosition + 1) % n;
   // skip completed players; no player1-all-then-player2; no per-roll round-robin
@@ -481,8 +546,8 @@ function advanceTurn(justCompletedFrame) {
 }
 
 function describeTurnKind(info, player) {
-  if (isPlayerComplete(player)) return "GAME COMPLETE — no roll available.";
-  if (info.isFrameComplete) return "FRAME COMPLETE — handing off.";
+  if (isPlayerComplete(player)) return "GAME COMPLETE â€” no roll available.";
+  if (info.isFrameComplete) return "FRAME COMPLETE â€” handing off.";
 
   const remaining = remainingPinsThisFrame(info);
   const frameLabel = `F${Math.min(info.frameNumber, TOTAL_FRAMES)}`;
@@ -492,16 +557,16 @@ function describeTurnKind(info, player) {
   // FINAL TURN (10th frame) rules
   if (isTenth) {
     if (info.rollNumber === 1) {
-      return `${frameLabel} ${sessionLabel}: FINAL TURN roll 1 — strike gives 2 bonus rolls; spare gives 1; open = 2 rolls only; score=sum of frame.`;
+      return `${frameLabel} ${sessionLabel}: FINAL TURN roll 1 â€” strike gives 2 bonus rolls; spare gives 1; open = 2 rolls only; score=sum of frame.`;
     }
     if (info.rollNumber === 2) {
-      return `${frameLabel} ${sessionLabel}: FINAL TURN roll 2 — spare gives 1 bonus; strike needs bonus; open=no extra; ${remaining} pin(s) left unless pins reset.`;
+      return `${frameLabel} ${sessionLabel}: FINAL TURN roll 2 â€” spare gives 1 bonus; strike needs bonus; open=no extra; ${remaining} pin(s) left unless pins reset.`;
     }
-    return `${frameLabel} ${sessionLabel}: FINAL TURN bonus roll — ${remaining} pin(s) up; after this no more rolls.`;
+    return `${frameLabel} ${sessionLabel}: FINAL TURN bonus roll â€” ${remaining} pin(s) up; after this no more rolls.`;
   }
 
   if (info.rollNumber === 1) {
-    return `${frameLabel} ${sessionLabel}: ROLL 1 — STRIKE possible (all 10); ${remaining} pins up.`;
+    return `${frameLabel} ${sessionLabel}: ROLL 1 â€” STRIKE possible (all 10); ${remaining} pins up.`;
   }
 
   if (remaining === 10) {
@@ -523,7 +588,7 @@ function setSelectedPins(value) {
 }
 
 function renderPinButtons(remaining) {
-  const maxPins = Math.min(9, remaining); // buttons 0–9; STRIKE separate sends 10
+  const maxPins = Math.min(9, remaining); // buttons 0â€“9; STRIKE separate sends 10
   if (!pinButtonsEl) return;
   pinButtonsEl.querySelectorAll("button[data-pins]").forEach((button) => {
     const pins = Number(button.dataset.pins);
@@ -604,7 +669,7 @@ async function startGame() {
   const names = readPlayerNames(count);
 
   if (names.length < MIN_PLAYERS || names.length > MAX_PLAYERS) {
-    setStatus(`Enter ${MIN_PLAYERS}–${MAX_PLAYERS} players.`, true);
+    setStatus(`Enter ${MIN_PLAYERS}â€“${MAX_PLAYERS} players.`, true);
     return;
   }
   if (names.some((name) => name.length === 0)) {
@@ -612,7 +677,7 @@ async function startGame() {
     return;
   }
 
-  setStatus("Starting game…");
+  setStatus("Starting gameâ€¦");
 
   try {
     // Live: POST start first to create the session and capture ids.
