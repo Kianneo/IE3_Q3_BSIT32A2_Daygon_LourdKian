@@ -2,3 +2,4 @@
 BowlingApi/obj/
 BowlingApi/.idea/
 BowlingApi/bowling.db*
+BowlingApi/dotnet-tools.json
